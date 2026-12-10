@@ -45,6 +45,44 @@ def _data_piu_recente(testo: str):
     return max(date) if date else None
 
 
+def _normalizza(pagina: str) -> str:
+    """Alcuni siti (es. Scuole in Cloud) mettono i contenuti dentro JSON con HTML codificato due volte."""
+    p = html.unescape(pagina).replace("\\/", "/").replace('\\"', '"')
+    return html.unescape(p) if "&lt;" in p or "&amp;" in p else p
+
+
+_ANNUNCIO = re.compile(r"[^<>\n]{0,120}interpell[^<>\n]{0,160}", re.I)
+
+
+def _annunci_in_testo(f: Fonte, url_pagina: str, pagina: str, gia: list) -> list[Interpello]:
+    """Avvisi in evidenza scritti come testo, non come link (es. 'INTERPELLO ATTIVO PER CL. CONCORSO A028')."""
+    oggi = datetime.now()
+    link_interpelli = next((urljoin(url_pagina, h) for h, t in _A.findall(pagina)
+                            if re.search(r"/sdg2/Interpelli/\w+|interpell", h, re.I)), url_pagina)
+    classi_gia = {c for it in gia for c in it.classi}
+    out, viste = [], set()
+    for m in _ANNUNCIO.finditer(pagina):
+        frase = pulisci(m.group(0))
+        if not e_interpello_docenti(frase) or not re.search(r"attiv|aperto|nuovo|pubblicat|\d{1,2}/\d{1,2}/20\d{2}", frase, re.I):
+            continue
+        classi = classi_concorso(frase)
+        fine = _data_fine(frase)
+        recente = _data_piu_recente(frase)
+        if not classi or (fine and fine < oggi) or (recente and recente < oggi - timedelta(days=30)):
+            continue
+        if set(classi) <= classi_gia | viste:
+            continue
+        viste |= set(classi)
+        out.append(Interpello(
+            istituto=f.istituto, provincia=f.provincia, codice_mecc=f.codice_mecc,
+            titolo=frase[:200], fonte="Sito della scuola (avviso in evidenza)", link_avviso=url_pagina,
+            link_candidatura=link_interpelli, classi=classi, ordine=ordine_da(classi, frase),
+            ore=ore_da(frase), scadenza=fine, email_candidatura="",
+            note="Avviso in evidenza sul sito: dettagli e candidatura nella pagina interpelli della scuola",
+        ))
+    return out
+
+
 def _apri(url: str):
     try:
         return rete.get(url, timeout=60)
@@ -117,18 +155,23 @@ def leggi(f: Fonte) -> tuple[list[Interpello], bool]:
             raise RuntimeError("pagina esclusa dal robots.txt del sito")
         if r is None or r.status_code != 200:
             raise RuntimeError(f"pagina del sito non raggiungibile ({getattr(r, 'status_code', 'rete')})")
-        return _avvisi_in_pagina(f, f.rif, r.text, visti), True
+        pagina = _normalizza(r.text)
+        trovati = _avvisi_in_pagina(f, f.rif, pagina, visti)
+        return trovati + _annunci_in_testo(f, f.rif, pagina, trovati), True
 
     # tipo "scuola": home + pagine interpelli tipiche
     base = "{0.scheme}://{0.netloc}".format(urlsplit(f.rif))
     trovati: list[Interpello] = []
-    pagina_interpelli = False
     r = _apri(f.rif)
     if r is None or r.status_code != 200:
         raise RuntimeError(f"sito non raggiungibile ({getattr(r, 'status_code', 'rete o robots.txt')})")
-    trovati += _avvisi_in_pagina(f, f.rif, r.text, visti)
+    home = _normalizza(r.text)
+    trovati += _avvisi_in_pagina(f, f.rif, home, visti)
+    annunci = _annunci_in_testo(f, f.rif, home, trovati)
+    trovati += annunci
+    pagina_interpelli = bool(annunci)
     # link nella home verso una pagina interpelli dedicata, poi gli indirizzi più comuni
-    candidate = [urljoin(f.rif, html.unescape(h)) for h, t in _A.findall(r.text)
+    candidate = [urljoin(f.rif, html.unescape(h)) for h, t in _A.findall(home)
                  if re.search(r"interpell", h + t, re.I) and not re.search(r"spaggiari\.eu|cerca\?tag=", h)]
     candidate += [base + p for p in PAGINE_TIPICHE]
     provate = set()
@@ -141,7 +184,9 @@ def leggi(f: Fonte) -> tuple[list[Interpello], bool]:
             continue
         if url.rstrip("/") != f.rif.rstrip("/"):
             pagina_interpelli = True
-            trovati += _avvisi_in_pagina(f, url, rr.text, visti)
+            pagina = _normalizza(rr.text)
+            nuovi = _avvisi_in_pagina(f, url, pagina, visti)
+            trovati += nuovi + _annunci_in_testo(f, url, pagina, trovati + nuovi)
         if len(provate) >= 8:
             break
     return trovati, pagina_interpelli
